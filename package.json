@@ -1,0 +1,56 @@
+{
+  "name": "creality-mcp",
+  "version": "0.4.0",
+  "description": "Local stdio MCP server for Creality printers on stock Creality OS.",
+  "type": "module",
+  "bin": {
+    "creality-mcp": "creality-mcp.js"
+  },
+  "files": [
+    "creality-mcp.js",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "start": "node creality-mcp.js",
+    "lint": "biome check . && markdownlint-cli2 \"**/*.md\" \"#node_modules/**\" \"#dist/**\" \"#.git/**\"",
+    "lint:fix": "biome check --write . && markdownlint-cli2 --fix \"**/*.md\" \"#node_modules/**\" \"#dist/**\" \"#.git/**\"",
+    "check": "npm run lint && npm test",
+    "test": "node --test"
+  },
+  "keywords": [
+    "mcp",
+    "model context protocol",
+    "creality",
+    "creality k1",
+    "3d printer",
+    "3d printing",
+    "printer control",
+    "camera",
+    "webrtc",
+    "ffmpeg"
+  ],
+  "license": "MIT",
+  "author": "Nabheet",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/nabheet/creality-mcp.git"
+  },
+  "homepage": "https://github.com/nabheet/creality-mcp#readme",
+  "bugs": {
+    "url": "https://github.com/nabheet/creality-mcp/issues"
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "dependencies": {
+    "werift": "0.29.4"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^2.6.12",
+    "markdownlint-cli2": "^0.25.0"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}

@@ -1,0 +1,329 @@
+name: CI
+
+# Single workflow file. This filename is the ONE trusted publisher configured
+# on npm (ci.yml). CI on PRs; publish on push to main (stable), v*-beta* tag
+# push (beta prerelease), or manual dispatch (staging beta).
+#
+# Stable version = max(newest stable `vX.Y.Z` tag, registry `latest`) + patch.
+# An intentional minor/major bump in package.json is honored as-is.
+# npm trusted publishing uses OpenID Connect (OIDC) and needs no token.
+# Publish retries transient failures up to 5x. PR runs never publish.
+#
+# RELEASE RULE (enforced by the "changes" step in `publish`): publish UNLESS
+# every path changed since the last release (newest stable v* tag) is
+# non-shipping.
+#   * NON-shipping (never cut a release): package-lock.json, .github/**,
+#     test/**, evidence/**, .gitignore, biome.json, .markdownlint-cli2.jsonc,
+#     and package.json
+#     when its only diffs are version and/or the INERT devDependencies (the
+#     allowlist in the step: @biomejs/biome, markdownlint-cli2, lint/test only).
+#   * Everything else ships: creality-mcp.js, README.md and LICENSE (listed in
+#     `files`), and package.json when any shipping field changes.
+#
+# The baseline is the last RELEASE tag, not this push's `before`, so a
+# shipping change whose publish failed stays "unreleased" and is retried by
+# the next run, including on a later non-shipping push.
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*-beta*"]
+  pull_request:
+    branches: [main]
+  merge_group:
+  workflow_dispatch:
+
+# Read-only GITHUB_TOKEN for every job that does not say otherwise (publish
+# and release declare their own blocks, which replace this one). Keeps a
+# future job from silently inheriting write access, and satisfies CodeQL
+# actions/missing-workflow-permissions.
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    concurrency:
+      # Cancel superseded PR runs only; main and tag runs must finish.
+      group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+      cancel-in-progress: true
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run lint
+      - run: npm test
+
+  publish:
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main')
+    needs: test
+    runs-on: ubuntu-latest
+    concurrency:
+      group: publish
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write # trusted publishing (OIDC)
+    outputs:
+      changed: ${{ steps.changes.outputs.changed }}
+      channel: ${{ steps.channel.outputs.tag }}
+      version: ${{ steps.publish.outputs.version }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # Tags and history are needed for the release guard.
+          fetch-depth: 0
+
+      # Writes changed=true|false; later publish steps require changed=true.
+      # The baseline is the last stable release tag, not the push's before.
+      - name: Determine whether there are unreleased shipping changes
+        id: changes
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          BEFORE: ${{ github.event.before }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+
+          emit() { # $1 = true|false (written to the step output), $2 = log line
+            echo "changed=$1" >> "$GITHUB_OUTPUT"
+            echo "$2"
+          }
+
+          # A beta tag push (v*-beta*) is an explicit release request.
+          if [ "$REF_TYPE" = "tag" ]; then
+            emit true "tag push: publishing"
+            exit 0
+          fi
+
+          # Manual dispatch = staging beta: a human asked for it.
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            emit true "workflow_dispatch: publishing"
+            exit 0
+          fi
+
+          # Newest stable vX.Y.Z tag reachable from the pushed commit marks the
+          # last shipped commit. Non-stable tags never become the baseline.
+          BASE="$(git tag --merged "$SHA" --list 'v*' 2>/dev/null \
+            | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n1 || true)"
+          if [ -n "$BASE" ]; then
+            echo "Baseline: last stable release tag ${BASE}"
+          else
+            # No stable release tag yet (first release): fall back to this push.
+            if [ -z "$BEFORE" ] || [ "$BEFORE" = "0000000000000000000000000000000000000000" ]; then
+              emit true "no release tag and no usable before commit: publishing"
+              exit 0
+            fi
+            BASE="$BEFORE"
+            echo "Baseline: no stable release tag yet, using before commit ${BASE}"
+          fi
+
+          # Shallow-checkout trap. If the baseline commit is not present, fail
+          # loudly instead of skipping (or falsely publishing) a release.
+          if ! git cat-file -e "${BASE}^{commit}" 2>/dev/null; then
+            echo "::error::baseline commit ${BASE} is not in this checkout; actions/checkout needs fetch-depth: 0 with tags"
+            exit 1
+          fi
+
+          # Squash merges make tag..sha exactly the unreleased diff.
+          # --no-renames: with rename detection on, `--name-only` reports only
+          # the NEW path of a rename, so a rename INTO a non-shipping path would
+          # hide the shipping file (e.g. `git mv creality-mcp.js .github/a.js`).
+          changed_paths="$(git diff --no-renames --name-only "$BASE" "$SHA")"
+          echo "Paths changed by ${BASE}..${SHA}:"
+          printf '%s\n' "$changed_paths"
+
+          # package.json ships when any field other than version and an INERT
+          # devDependency differs. INERT is the explicit list below (lint/test
+          # only, never shipped); EVERYTHING ELSE defaults to shipping, so any
+          # future runtime or packaging dependency still cuts a release when
+          # bumped. jq -S normalises key order; on any error (e.g. file absent)
+          # treat it as shipping.
+          INERT_DEVDEPS='["@biomejs/biome","markdownlint-cli2"]'
+
+          # The literal above is the list this commit publishes under. The guard
+          # compares against the copy on the base revision instead, so a PR that
+          # adds a dependency to the list cannot skip that dependency's own
+          # release: the entry has to land through review first. No literal on
+          # the base (guard newly added) means everything ships, the
+          # fail-closed direction.
+          INERT_DEVDEPS="$(git show "${BASE}:.github/workflows/ci.yml" 2>/dev/null \
+            | sed -n "s/^[[:space:]]*INERT_DEVDEPS='\(.*\)'[[:space:]]*$/\1/p" \
+            | head -n1 || true)"
+          [ -n "$INERT_DEVDEPS" ] || INERT_DEVDEPS='[]'
+
+          pkg_shipping_changed() {
+            local before after
+            # Single quotes are deliberate: $inert/$k are jq variables, not
+            # shell ones.
+            # shellcheck disable=SC2016
+            local normalise='del(.version)
+              | if has("devDependencies")
+                then .devDependencies |= with_entries(select(.key as $k | ($inert | index($k)) | not))
+                else . end
+              | if (.devDependencies // {}) == {} then del(.devDependencies) else . end'
+            before="$(git show "${BASE}:package.json" 2>/dev/null | jq -S --argjson inert "$INERT_DEVDEPS" "$normalise")" || return 0
+            after="$(git show "${SHA}:package.json" 2>/dev/null | jq -S --argjson inert "$INERT_DEVDEPS" "$normalise")" || return 0
+            [ "$before" != "$after" ]
+          }
+
+          publish=false
+          while IFS= read -r path; do
+            [ -z "$path" ] && continue
+            case "$path" in
+              package-lock.json|.github/*|test/*|evidence/*|.gitignore|biome.json|.markdownlint-cli2.jsonc)
+                echo "  skip:    $path (non-shipping)"
+                ;;
+              package.json)
+                if pkg_shipping_changed; then
+                  echo "  PUBLISH: $path (a shipping field changed)"
+                  publish=true
+                else
+                  echo "  skip:    $path (only version/inert devDependencies changed)"
+                fi
+                ;;
+              *)
+                echo "  PUBLISH: $path"
+                publish=true
+                ;;
+            esac
+          done <<< "$changed_paths"
+
+          emit "$publish" "RESULT: changed=$publish"
+
+      - uses: actions/setup-node@v7
+        if: steps.changes.outputs.changed == 'true'
+        with:
+          node-version: 24
+          cache: npm
+          registry-url: https://registry.npmjs.org/
+      - run: npm ci --ignore-scripts
+        if: steps.changes.outputs.changed == 'true'
+        timeout-minutes: 2
+      - name: Determine channel (latest / beta)
+        id: channel
+        if: steps.changes.outputs.changed == 'true'
+        run: |
+          if [[ "${{ github.ref_type }}" == "tag" ]]; then
+            TAG_VERSION="${GITHUB_REF_NAME#v}"
+            CUR=$(npm pkg get version | tr -d '"')
+            if [[ "$CUR" != "$TAG_VERSION" || "$CUR" != *-beta.* ]]; then
+              echo "::error::tag ${GITHUB_REF_NAME} does not match package.json version ${CUR}"
+              exit 1
+            fi
+            echo "tag=beta" >> "$GITHUB_OUTPUT"
+          elif [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            # manual staging: next -beta.X after the last published beta
+            CUR=$(npm pkg get version | tr -d '"')
+            LAST_BETA=$(npm view creality-mcp@beta version 2>/dev/null || true)
+            if [ -n "$LAST_BETA" ]; then
+              LAST_BASE="${LAST_BETA%-beta.*}"
+              NEXT_BASE=$(printf '%s\n' "$CUR" "$LAST_BASE" | sort -V | tail -1)
+              if [ "$NEXT_BASE" = "$LAST_BASE" ] && [ "$NEXT_BASE" != "$CUR" ]; then
+                N="${LAST_BETA##*-beta.}"
+                npm version "${NEXT_BASE}-beta.$((N + 1))" --no-git-tag-version --no-commit-hooks
+              else
+                npm version prerelease --preid=beta --no-git-tag-version --no-commit-hooks
+              fi
+            else
+              npm version prerelease --preid=beta --no-git-tag-version --no-commit-hooks
+            fi
+            echo "tag=beta" >> "$GITHUB_OUTPUT"
+          else
+            # merge to main -> next patch above both the newest stable tag
+            # and the registry latest version. Only plain vX.Y.Z tags count.
+            LAST_TAG=$(git tag --list 'v*' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sed 's/^v//' | sort -V | tail -n1 || true)
+            LAST_REG=$(npm view creality-mcp@latest version 2>/dev/null || true)
+            if [ -z "$LAST_REG" ]; then
+              echo "::warning::could not read the registry's latest version; deriving from tags only"
+            fi
+            LAST=$(printf '%s\n%s\n' "$LAST_TAG" "$LAST_REG" | sed '/^$/d' | sort -V | tail -n1)
+            CUR=$(npm pkg get version | tr -d '"')
+            echo "Baseline candidates: tag=${LAST_TAG:-none} registry=${LAST_REG:-none} -> ${LAST:-none}"
+            if [ -n "$LAST" ] && [ "$(printf '%s\n%s' "$CUR" "$LAST" | sort -V | tail -1)" = "$LAST" ]; then
+              # tree at/below the baseline -> align to it (unless equal), then
+              # bump patch; npm errors on "Version not changed" if the align
+              # target equals the current version
+              if [ "$CUR" != "$LAST" ]; then
+                npm version "$LAST" --no-git-tag-version --no-commit-hooks
+              fi
+              npm version patch --no-git-tag-version --no-commit-hooks
+            else
+              # tree version ahead (intentional minor/major bump) -> as-is
+              :
+            fi
+            echo "tag=latest" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Show derived publishing target
+        if: steps.changes.outputs.changed == 'true'
+        run: 'echo "Derived target: $(npm pkg get version) to tag ${{ steps.channel.outputs.tag }} (a version conflict bumps the patch and republishes)"'
+      - name: Publish (bump on version conflict, retry transient)
+        id: publish
+        if: steps.changes.outputs.changed == 'true'
+        timeout-minutes: 5
+        run: |
+          # A version conflict on latest bumps the patch (up to twice);
+          # other failures retry as transient errors.
+          bumps=0
+          attempts=0
+          while [ "$attempts" -lt 5 ]; do
+            attempts=$((attempts + 1))
+            if OUT=$(npm publish --tag ${{ steps.channel.outputs.tag }} --provenance --access public 2>&1); then
+              echo "$OUT"
+              V=$(npm pkg get version | tr -d '"')
+              echo "Published $V"
+              echo "version=$V" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            if grep -qiE "cannot publish over|previously published|previously staged|npm error code E409" <<<"$OUT"; then
+              if [ "${{ steps.channel.outputs.tag }}" = "latest" ] && [ "$bumps" -lt 2 ]; then
+                bumps=$((bumps + 1))
+                echo "$OUT" >&2
+                echo "Version conflict: bumping patch and retrying ($bumps/2)" >&2
+                npm version patch --no-git-tag-version --no-commit-hooks
+                continue
+              fi
+              echo "$OUT" >&2
+              echo "Version conflict: not retrying" >&2
+              exit 1
+            fi
+            echo "$OUT"
+            echo "Publish failed (transient?), retrying ($attempts/5)..."
+            sleep 3
+          done
+          exit 1
+  release:
+    needs: publish
+    if: needs.publish.outputs.changed == 'true' && (needs.publish.outputs.channel == 'latest' || github.ref_type == 'tag')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - name: Push release tag (stable only)
+        if: needs.publish.outputs.channel == 'latest'
+        env:
+          VERSION: ${{ needs.publish.outputs.version }}
+        run: |
+          git tag "v$VERSION"
+          git push origin "v$VERSION"
+      - uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3
+        if: needs.publish.outputs.channel == 'latest'
+        with:
+          tag_name: v${{ needs.publish.outputs.version }}
+          generate_release_notes: true
+      - uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3
+        if: github.ref_type == 'tag'
+        with:
+          tag_name: ${{ github.ref_name }}
+          generate_release_notes: true
+          prerelease: true
+
+  # PR builds intentionally do not publish prereleases. The npm trusted
+  # publisher (OIDC) is scoped to this workflow, so a PR job with id-token:
+  # write could publish unmerged PR content. PR runs only lint and test.

@@ -5,7 +5,8 @@
 [![License](https://img.shields.io/github/license/nabheet/creality-mcp)](LICENSE)
 
 Local Model Context Protocol (MCP) server for Creality printers running stock Creality OS.
-It exposes printer status, print control, and camera snapshots over standard input/output.
+It exposes printer status, print control, camera snapshots, and timelapse video listing and
+download over standard input/output.
 Status and control paths use Node.js 24 built-ins only: global `WebSocket`, `fetch`, and
 `FormData`. The camera snapshot tool uses the pinned `werift` WebRTC library (MIT license)
 and needs `ffmpeg` on PATH.
@@ -79,6 +80,20 @@ No log lines are written to standard output.
   history, objects in the current job, bed probe mesh, motion parameters).
 - `creality_download`: downloads one stored `.gcode` file to an absolute local path directly
   inside `~/Downloads/creality`. Refuses to overwrite an existing file.
+- `creality_timelapse_list`: read-only list of stored timelapse videos from the printer over
+  the WebSocket, up to 50 entries. Each entry reports the gcode file, video name, bytes, start
+  time (Unix seconds), and video duration in seconds.
+- `creality_timelapse_download`: downloads one timelapse video with HTTP GET from
+  `/downloads/video/<videoName>` to an absolute local path. Video names must match
+  `^[0-9]+\.mp4$`. The destination must be absolute and its parent directory must already
+  exist; it is not confined to `~/Downloads/creality`, so a caller can create a file at any
+  path the user can write. An existing destination is refused. Streams to a temporary file in
+  the destination directory, then publishes it without overwriting by hard-linking it to the
+  destination and removing the temporary file (mode 0600). Filesystems without hard links are
+  refused. If removing the temporary file fails after publication, the result includes
+  `tempFileRemaining` with the path of a second hard link to the same published file (not a
+  copy); remove that path if present. Caps downloads at 1 GiB and rejects a body that does not
+  match `Content-Length`. Does not send Range headers.
 - `creality_exclude_object`: exclude one object from the current print. Refuses unless printing.
 - `creality_light`, `creality_speed`, `creality_fans`, `creality_temp`: chamber light, print
   speed percentage, fan toggles, and nozzle/bed temperature setpoints.
@@ -161,6 +176,16 @@ this work. Unit tests use local fake WebSocket and HTTP servers.
   FIFO as they arrive, with bounded pre-roll until a reader opens. Opening the FIFO in the
   media panel with `/media --live /tmp/camera-panel.fifo` was verified against the live
   printer on 2026-12-28.
+- Timelapse playback (2026-12-29): `GET http://<host>/downloads/video/<videoName>` with a
+  numeric `.mp4` name returns 200 with `Content-Type: video/mp4`, `Content-Length`,
+  `Accept-Ranges: bytes`, `ETag`, and `Last-Modified`. A ranged GET for one byte sent a large
+  body instead of only the requested byte range, so the client sends plain GET and checks
+  `Content-Length`. The
+  WebSocket request `{"method":"get","params":{"reqElapseVideoList":1}}` over
+  `ws://<host>:9999` returned `elapseVideoList` with 50 entries carrying `gcodename`,
+  `videoname`, `size`, `starttime`, `duration`, and related metadata. The request shape and
+  list field come from Creality Print's device-page bundle (`DeviceTimeLapseVideos`); see
+  `evidence/evidence-timelapse.md`.
 
 ### Command shape verified from the printer's web UI source
 
@@ -210,9 +235,10 @@ uses the wrapped frame.
   frame shapes come from the web UI source above. The read tools (`creality_files`,
   `creality_history`, `creality_objects`, `creality_bed_mesh`, `creality_printer_params`) were
   verified against live responses on 2026-12-28.
-- Printer-side timelapse activation was not found in the fetched web UI bundle (only
-  `videoElapse*` state fields exist there). Recording is client-side instead, via
-  `creality_record_start` / `creality_record_stop`.
+- Printer-side timelapse activation or capture commands were not found in the fetched printer
+  web UI bundle (only `videoElapse*` state fields exist there). Recording is client-side
+  instead, via `creality_record_start` / `creality_record_stop`. Timelapse playback listing and
+  download are documented above; those tools do not start or configure capture.
 - The served web UI's exact strings for states 0-5 are "Printing stopped", "Printing",
   "printing complete", "Printing failed", "print abort", and "Printing Paused". The server's
   normalized labels (`idle`, `printing`, `complete`, `failed`, `stopped`, `paused`) follow the
@@ -243,7 +269,8 @@ not contact a real printer. Camera tests use fake servers and injected capture/d
 functions; the ffmpeg decode test generates its sample at run time and skips when ffmpeg is
 absent. Stream lifecycle tests use a real temporary FIFO with an injected fake connection.
 Control tests assert exact frames and gate refusals; read-tool tests use scripted fake
-responses.
+responses. Timelapse tests cover list mapping, video-name validation, overwrite refusal, the
+size cap, and temp-file cleanup on truncation and `Content-Length` mismatch.
 
 [creality-notes]: https://github.com/ChestnutLabs/printer-protocol-orchard
 
@@ -276,4 +303,6 @@ Connect (OIDC). The single workflow `.github/workflows/ci.yml` is the trusted pu
 - `LICENSE`: MIT license.
 - `evidence/evidence-control-shapes.md`: printer web UI command-shape excerpts.
 - `evidence/evidence-state-labels.md`: state-label source excerpts.
+- `evidence/evidence-timelapse.md`: timelapse listing and download source excerpts and
+  observations.
 - `.github/workflows/ci.yml`: lint, test, publish, and release jobs.

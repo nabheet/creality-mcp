@@ -3,7 +3,16 @@ import { spawn, spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import { EventEmitter } from "node:events";
 import { createReadStream } from "node:fs";
-import { mkdtemp, readFile, rm, stat, symlink, truncate, writeFile } from "node:fs/promises";
+import {
+  mkdtemp,
+  readdir,
+  readFile,
+  rm,
+  stat,
+  symlink,
+  truncate,
+  writeFile,
+} from "node:fs/promises";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
@@ -16,11 +25,13 @@ import {
   connectWebrtcVideo,
   createRpcHandler,
   downloadGcode,
+  downloadTimelapseVideo,
   FifoWriter,
   formatStatus,
   h264ToJpeg,
   handleRpc,
   isIdle,
+  listTimelapseVideos,
   MAX_UPLOAD_BYTES,
   mergeState,
   pausePrint,
@@ -419,6 +430,8 @@ test("initialize and tools/list return the MCP schemas", async () => {
       "creality_bed_mesh",
       "creality_printer_params",
       "creality_download",
+      "creality_timelapse_list",
+      "creality_timelapse_download",
       "creality_light",
       "creality_speed",
       "creality_fans",
@@ -439,6 +452,8 @@ test("initialize and tools/list return the MCP schemas", async () => {
   );
   assert.equal(byName.get("creality_status").annotations.readOnlyHint, true);
   assert.equal(byName.get("creality_snapshot").annotations.readOnlyHint, true);
+  assert.equal(byName.get("creality_timelapse_list").annotations.readOnlyHint, true);
+  assert.equal(byName.get("creality_timelapse_download").annotations.readOnlyHint, false);
   assert.deepEqual(byName.get("creality_status").inputSchema.properties, {});
   assert.deepEqual(byName.get("creality_upload").inputSchema.required, ["path"]);
   assert.equal(byName.get("creality_upload").inputSchema.properties.path.type, "string");
@@ -1475,6 +1490,79 @@ test("creality_history maps history entries", async () => {
   }
 });
 
+test("creality_timelapse_list requests and maps elapseVideoList entries", async () => {
+  const entries = Array.from({ length: 51 }, (_, index) => ({
+    gcodename: `part-${index}.gcode`,
+    videoname: `${1700000000 + index}.mp4`,
+    size: 12345678 + index,
+    starttime: 1700000000 + index,
+    duration: 455 + index,
+  }));
+  entries[0] = {
+    name: "/usr/data/printer_data/gcodes/part-1.gcode",
+    videoname: "1700000000.mp4",
+    size: 12345678,
+    starttime: 1700000000,
+    duration: 455,
+  };
+  const server = await scriptedWsServer([{ elapseVideoList: entries }]);
+  const handler = createRpcHandler({
+    host: "127.0.0.1",
+    wsPort: server.port,
+    settleMs: 200,
+  });
+  try {
+    const response = await callToolForTest(handler, 56, "creality_timelapse_list");
+    assert.equal(response.result.isError, undefined);
+    const payload = JSON.parse(response.result.content[0].text);
+    assert.equal(payload.count, 50);
+    assert.equal(payload.videos.length, 50);
+    assert.deepEqual(payload.videos[0], {
+      gcodeFile: "part-1.gcode",
+      videoName: "1700000000.mp4",
+      bytes: 12345678,
+      startTime: 1700000000,
+      durationSec: 455,
+    });
+    assert.deepEqual(JSON.parse(server.messages[0]), {
+      method: "get",
+      params: { reqElapseVideoList: 1 },
+    });
+    assert.equal(server.messages.length, 1);
+  } finally {
+    await server.close();
+  }
+});
+
+test("creality_timelapse_list reports a missing list and times out without a reply", async () => {
+  const statusOnly = await scriptedWsServer([sampleState()]);
+  const silent = await createFakeWsServer(() => {});
+  const handler = createRpcHandler({
+    host: "127.0.0.1",
+    wsPort: statusOnly.port,
+    settleMs: 30,
+  });
+  try {
+    const missing = await callToolForTest(handler, 57, "creality_timelapse_list");
+    assert.equal(missing.result.isError, true);
+    assert.match(missing.result.content[0].text, /Printer returned no timelapse video list/);
+
+    await assert.rejects(
+      () =>
+        listTimelapseVideos({
+          host: "127.0.0.1",
+          wsPort: silent.port,
+          settleMs: 50,
+          timeoutMs: 50,
+        }),
+      /Timed out waiting for response/,
+    );
+  } finally {
+    await statusOnly.close();
+    await silent.close();
+  }
+});
+
 test("creality_objects parses stringified object lists", async () => {
   const server = await scriptedWsServer([
     {
@@ -1961,6 +2049,335 @@ test("creality_download writes only inside the download directory", async () => 
   }
 });
 
+test("creality_timelapse_download streams validated videos and refuses overwrite", async () => {
+  const scratch = await mkdtemp(path.join(os.tmpdir(), "creality-timelapse-test-"));
+  const body = Buffer.from(`fake-mp4-${"x".repeat(32)}`);
+  const httpServer = await createFakeHttpServer((request, response) => {
+    if (request.url === "/downloads/video/1700000000.mp4") {
+      response.writeHead(200, {
+        "content-type": "video/mp4",
+        "content-length": String(body.length),
+      });
+      response.end(body);
+    } else {
+      response.writeHead(404);
+      response.end();
+    }
+  });
+  const handler = createRpcHandler({ host: "127.0.0.1", httpPort: httpServer.port });
+  const dest = path.join(scratch, "1700000000.mp4");
+
+  try {
+    const ok = await callToolForTest(handler, 101, "creality_timelapse_download", {
+      videoName: "1700000000.mp4",
+      destinationPath: dest,
+    });
+    assert.equal(ok.result.isError, undefined);
+    const payload = JSON.parse(ok.result.content[0].text);
+    assert.equal(payload.downloaded, true);
+    assert.equal(payload.videoName, "1700000000.mp4");
+    assert.equal(payload.destinationPath, dest);
+    assert.equal(payload.bytes, body.length);
+    assert.deepEqual(await readFile(dest), body);
+    assert.equal((await stat(dest)).mode & 0o777, 0o600);
+    assert.deepEqual(await readdir(scratch), ["1700000000.mp4"]);
+    assert.equal(httpServer.requests.length, 1);
+    assert.equal(httpServer.requests[0].method, "GET");
+    assert.equal(httpServer.requests[0].url, "/downloads/video/1700000000.mp4");
+    assert.equal(httpServer.requests[0].headers.range, undefined);
+    assert.equal(httpServer.requests[0].headers["accept-encoding"], "identity");
+
+    for (const videoName of [
+      "../1700000000.mp4",
+      "1700000000.mov",
+      "12/1700000000.mp4",
+      "/1700000000.mp4",
+    ]) {
+      const bad = await callToolForTest(handler, 102, "creality_timelapse_download", {
+        videoName,
+        destinationPath: path.join(scratch, "bad.mp4"),
+      });
+      assert.equal(bad.result.isError, true);
+      assert.match(bad.result.content[0].text, /videoName must be a printer timelapse filename/);
+    }
+    assert.equal(httpServer.requests.length, 1);
+
+    const again = await callToolForTest(handler, 103, "creality_timelapse_download", {
+      videoName: "1700000000.mp4",
+      destinationPath: dest,
+    });
+    assert.equal(again.result.isError, true);
+    assert.match(again.result.content[0].text, /already exists/);
+    assert.equal(httpServer.requests.length, 1);
+
+    const missingDir = await callToolForTest(handler, 104, "creality_timelapse_download", {
+      videoName: "1700000000.mp4",
+      destinationPath: path.join(scratch, "nope", "x.mp4"),
+    });
+    assert.equal(missingDir.result.isError, true);
+    assert.match(missingDir.result.content[0].text, /Destination directory does not exist/);
+    assert.equal(httpServer.requests.length, 1);
+  } finally {
+    await httpServer.close();
+    await rm(scratch, { recursive: true, force: true });
+  }
+});
+
+test("downloadTimelapseVideo enforces the size cap and cleans up", async () => {
+  const scratch = await mkdtemp(path.join(os.tmpdir(), "creality-timelapse-test-"));
+  const big = Buffer.alloc(64, 0x61);
+  const chunkedServer = await createFakeHttpServer((_request, response) => {
+    response.writeHead(200, { "content-type": "video/mp4" });
+    response.end(big);
+  });
+  const declaredServer = await createFakeHttpServer((_request, response) => {
+    response.writeHead(200, {
+      "content-type": "video/mp4",
+      "content-length": String(big.length),
+    });
+    response.end(big);
+  });
+  const dest = path.join(scratch, "cap.mp4");
+
+  try {
+    await assert.rejects(
+      () =>
+        downloadTimelapseVideo({
+          videoName: "1700000000.mp4",
+          destinationPath: dest,
+          host: "127.0.0.1",
+          httpPort: chunkedServer.port,
+          maxBytes: 32,
+        }),
+      /exceeded 32 bytes/,
+    );
+    assert.deepEqual(await readdir(scratch), []);
+
+    await assert.rejects(
+      () =>
+        downloadTimelapseVideo({
+          videoName: "1700000000.mp4",
+          destinationPath: dest,
+          host: "127.0.0.1",
+          httpPort: declaredServer.port,
+          maxBytes: 32,
+        }),
+      /exceeds 32 bytes \(Content-Length 64\)/,
+    );
+    assert.deepEqual(await readdir(scratch), []);
+  } finally {
+    await chunkedServer.close();
+    await declaredServer.close();
+    await rm(scratch, { recursive: true, force: true });
+  }
+});
+
+test("downloadTimelapseVideo removes the temp file on truncation and Content-Length mismatch", async () => {
+  const scratch = await mkdtemp(path.join(os.tmpdir(), "creality-timelapse-test-"));
+  const httpServer = await createFakeHttpServer((_request, response) => {
+    response.writeHead(200, {
+      "content-type": "video/mp4",
+      "content-length": "100",
+    });
+    response.write(Buffer.alloc(10, 0x61));
+    setTimeout(() => response.destroy(), 10);
+  });
+  const dest = path.join(scratch, "truncated.mp4");
+
+  try {
+    await assert.rejects(
+      () =>
+        downloadTimelapseVideo({
+          videoName: "1700000000.mp4",
+          destinationPath: dest,
+          host: "127.0.0.1",
+          httpPort: httpServer.port,
+        }),
+      (error) => error?.name === "TypeError" && error?.cause?.code === "UND_ERR_SOCKET",
+    );
+    assert.deepEqual(await readdir(scratch), []);
+    await assert.rejects(stat(dest));
+
+    const shortBody = Buffer.alloc(10, 0x62);
+    await assert.rejects(
+      () =>
+        downloadTimelapseVideo({
+          videoName: "1700000000.mp4",
+          destinationPath: dest,
+          host: "127.0.0.1",
+          fetchImpl: async () =>
+            new Response(shortBody, {
+              status: 200,
+              headers: {
+                "content-type": "video/mp4",
+                "content-length": "100",
+              },
+            }),
+        }),
+      /truncated: expected 100 bytes, got 10/,
+    );
+    assert.deepEqual(await readdir(scratch), []);
+    await assert.rejects(stat(dest));
+  } finally {
+    await httpServer.close();
+    await rm(scratch, { recursive: true, force: true });
+  }
+});
+
+test("downloadTimelapseVideo refuses a destination created after the pre-check", async () => {
+  const scratch = await mkdtemp(path.join(os.tmpdir(), "creality-timelapse-test-"));
+  const dest = path.join(scratch, "race.mp4");
+
+  try {
+    await assert.rejects(
+      () =>
+        downloadTimelapseVideo({
+          videoName: "1700000000.mp4",
+          destinationPath: dest,
+          host: "127.0.0.1",
+          fetchImpl: async () => {
+            await writeFile(dest, "existing");
+            return new Response(Buffer.alloc(8), {
+              status: 200,
+              headers: {
+                "content-type": "video/mp4",
+                "content-length": "8",
+              },
+            });
+          },
+        }),
+      /already exists/,
+    );
+    assert.equal(await readFile(dest, "utf8"), "existing");
+    assert.deepEqual(await readdir(scratch), ["race.mp4"]);
+  } finally {
+    await rm(scratch, { recursive: true, force: true });
+  }
+});
+
+test("downloadTimelapseVideo validates Content-Length and handles its absence", async () => {
+  const scratch = await mkdtemp(path.join(os.tmpdir(), "creality-timelapse-test-"));
+  const dest = path.join(scratch, "length.mp4");
+  const body = Buffer.from("fake-mp4-data");
+
+  try {
+    await assert.rejects(
+      () =>
+        downloadTimelapseVideo({
+          videoName: "1700000000.mp4",
+          destinationPath: dest,
+          host: "127.0.0.1",
+          fetchImpl: async () =>
+            new Response(body, {
+              status: 200,
+              headers: { "content-type": "video/mp4", "content-length": "abc" },
+            }),
+        }),
+      /Invalid Content-Length header/,
+    );
+    assert.deepEqual(await readdir(scratch), []);
+
+    const ok = await downloadTimelapseVideo({
+      videoName: "1700000000.mp4",
+      destinationPath: dest,
+      host: "127.0.0.1",
+      fetchImpl: async () =>
+        new Response(body, {
+          status: 200,
+          headers: { "content-type": "video/mp4" },
+        }),
+    });
+    assert.equal(ok.bytes, body.length);
+    assert.deepEqual(await readFile(dest), body);
+  } finally {
+    await rm(scratch, { recursive: true, force: true });
+  }
+});
+
+test("downloadTimelapseVideo reports a leftover temp file after publication", async () => {
+  const scratch = await mkdtemp(path.join(os.tmpdir(), "creality-timelapse-test-"));
+  const dest = path.join(scratch, "published.mp4");
+  const body = Buffer.from("published-video");
+
+  try {
+    const result = await downloadTimelapseVideo({
+      videoName: "1700000000.mp4",
+      destinationPath: dest,
+      host: "127.0.0.1",
+      fetchImpl: async () =>
+        new Response(body, {
+          status: 200,
+          headers: {
+            "content-type": "video/mp4",
+            "content-length": String(body.length),
+          },
+        }),
+      rmImpl: async () => {
+        throw Object.assign(new Error("busy"), { code: "EBUSY" });
+      },
+    });
+    assert.equal(result.downloaded, true);
+    assert.equal(result.bytes, body.length);
+    assert.match(result.tempFileRemaining, /\.creality-timelapse-[0-9a-f]+\.part$/);
+    assert.deepEqual(await readFile(dest), body);
+    assert.deepEqual(await readFile(result.tempFileRemaining), body);
+    assert.equal((await readdir(scratch)).length, 2);
+  } finally {
+    await rm(scratch, { recursive: true, force: true });
+  }
+});
+
+test("downloadTimelapseVideo rejects partial statuses and hard-link failures cleanly", async () => {
+  const scratch = await mkdtemp(path.join(os.tmpdir(), "creality-timelapse-test-"));
+  const dest = path.join(scratch, "status.mp4");
+
+  try {
+    await assert.rejects(
+      () =>
+        downloadTimelapseVideo({
+          videoName: "1700000000.mp4",
+          destinationPath: dest,
+          host: "127.0.0.1",
+          fetchImpl: async () =>
+            new Response(Buffer.from("part"), {
+              status: 206,
+              headers: {
+                "content-type": "video/mp4",
+                "content-length": "4",
+              },
+            }),
+        }),
+      /Timelapse download failed: HTTP 206/,
+    );
+    assert.deepEqual(await readdir(scratch), []);
+
+    await assert.rejects(
+      () =>
+        downloadTimelapseVideo({
+          videoName: "1700000000.mp4",
+          destinationPath: dest,
+          host: "127.0.0.1",
+          fetchImpl: async () =>
+            new Response(Buffer.from("video"), {
+              status: 200,
+              headers: {
+                "content-type": "video/mp4",
+                "content-length": "5",
+              },
+            }),
+          linkImpl: async () => {
+            throw Object.assign(new Error("operation not supported"), { code: "ENOTSUP" });
+          },
+        }),
+      /hard link failed with ENOTSUP/,
+    );
+    assert.deepEqual(await readdir(scratch), []);
+    await assert.rejects(stat(dest));
+  } finally {
+    await rm(scratch, { recursive: true, force: true });
+  }
+});
+
 test("downloadGcode rejects promptly when the writer fails under backpressure", async () => {
   const scratch = await mkdtemp(path.join(os.tmpdir(), "creality-download-test-"));
   const downloadDir = path.join(scratch, "dl");
@@ -2149,5 +2566,5 @@ test("the stdio server handles newline-delimited JSON-RPC without noise on stdou
   assert.equal(lines[0].id, 1);
   assert.equal(lines[0].result.serverInfo.name, "creality-mcp");
   assert.equal(lines[1].id, 2);
-  assert.equal(lines[1].result.tools.length, 34);
+  assert.equal(lines[1].result.tools.length, 36);
 });

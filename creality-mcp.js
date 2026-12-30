@@ -2,7 +2,7 @@
 import { spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { createWriteStream, constants as fsConstants, realpathSync } from "node:fs";
-import { chmod, lstat, mkdir, open, rm, stat } from "node:fs/promises";
+import { chmod, link, lstat, mkdir, open, rm, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
 import readline from "node:readline";
@@ -15,11 +15,13 @@ const STATUS_SETTLE_MS = 1100;
 const COMMAND_SETTLE_MS = 250;
 const REQUEST_TIMEOUT_MS = 5000;
 const UPLOAD_TIMEOUT_MS = 120000;
+const TIMELAPSE_DOWNLOAD_TIMEOUT_MS = 10 * 60 * 1000;
 const MAX_STATUS_FRAME_CHARS = 64 * 1024;
 const MAX_STATE_DEPTH = 8;
 const MAX_TEXT_FIELD_CHARS = 256;
 const MAX_HTTP_RESPONSE_BYTES = 16 * 1024;
 export const MAX_UPLOAD_BYTES = 256 * 1024 * 1024;
+export const MAX_TIMELAPSE_BYTES = 1024 * 1024 * 1024;
 export const MAX_CAMERA_H264_BYTES = 16 * 1024 * 1024;
 export const MAX_RTP_PACKETS = 50_000;
 export const MAX_SIGNALING_ANSWER_BYTES = 64 * 1024;
@@ -379,6 +381,13 @@ function validateGcodeFilename(filename) {
     throw new Error("filename must end with .gcode");
   }
   return filename;
+}
+
+function validateTimelapseVideoName(videoName) {
+  if (typeof videoName !== "string" || !/^[0-9]+\.mp4$/.test(videoName)) {
+    throw new Error("videoName must be a printer timelapse filename like 1700000000.mp4");
+  }
+  return videoName;
 }
 
 function fileTooLarge(localPath) {
@@ -1152,6 +1161,7 @@ export function requestPrinter({
   repeatMs = 0,
   WebSocketImpl = globalThis.WebSocket,
   onFrame,
+  until,
 } = {}) {
   validateHost(host);
   if (typeof WebSocketImpl !== "function") {
@@ -1231,6 +1241,15 @@ export function requestPrinter({
       if (frames === 1) {
         if (settleMs <= 0) succeed();
         else settleTimer = setTimeout(succeed, settleMs);
+      }
+      if (!finished && typeof until === "function") {
+        let complete = false;
+        try {
+          complete = until(state, message);
+        } catch {
+          complete = false;
+        }
+        if (complete) succeed();
       }
     });
 
@@ -1393,6 +1412,46 @@ export async function listHistory({
     sizeBytes: toNumber(entry?.size),
   }));
   return { history, count: history.length, totalJobs: toNumber(state.totalJob) };
+}
+
+export async function listTimelapseVideos({
+  host = printerHost(),
+  wsPort = WS_PORT,
+  settleMs = 2000,
+  timeoutMs = 8000,
+  WebSocketImpl = globalThis.WebSocket,
+} = {}) {
+  const state = await requestPrinter({
+    host,
+    wsPort,
+    payload: { method: "get", params: { reqElapseVideoList: 1 } },
+    settleMs,
+    timeoutMs,
+    WebSocketImpl,
+    until: (current) => Array.isArray(current.elapseVideoList),
+  });
+  if (!Array.isArray(state.elapseVideoList)) {
+    throw new Error("Printer returned no timelapse video list");
+  }
+  const videos = state.elapseVideoList
+    .slice(0, 50)
+    .filter(isPlainObject)
+    .map((entry) => {
+      const gcodePath =
+        typeof entry.gcodename === "string" && entry.gcodename
+          ? entry.gcodename
+          : typeof entry.name === "string"
+            ? entry.name
+            : null;
+      return {
+        gcodeFile: gcodePath ? cleanText(path.posix.basename(gcodePath)) : null,
+        videoName: cleanText(entry.videoname),
+        bytes: toNumber(entry.size),
+        startTime: toNumber(entry.starttime),
+        durationSec: toNumber(entry.duration),
+      };
+    });
+  return { videos, count: videos.length };
 }
 
 export async function listPrintObjects({
@@ -1626,6 +1685,173 @@ export async function downloadGcode({
     throw error;
   }
   return { downloaded: true, filename: safeName, destinationPath, bytes };
+}
+
+async function pathExists(targetPath) {
+  try {
+    await lstat(targetPath);
+    return true;
+  } catch (error) {
+    if (error?.code === "ENOENT") return false;
+    throw error;
+  }
+}
+
+async function writeFileChunk(handle, buffer) {
+  let offset = 0;
+  while (offset < buffer.length) {
+    const { bytesWritten } = await handle.write(buffer, offset, buffer.length - offset);
+    if (!Number.isInteger(bytesWritten) || bytesWritten <= 0) {
+      throw new Error("Failed to write timelapse video to disk");
+    }
+    offset += bytesWritten;
+  }
+}
+
+export async function downloadTimelapseVideo({
+  videoName,
+  destinationPath,
+  host = printerHost(),
+  httpPort = HTTP_PORT,
+  fetchImpl = globalThis.fetch,
+  maxBytes = MAX_TIMELAPSE_BYTES,
+  linkImpl = link,
+  rmImpl = rm,
+} = {}) {
+  validateHost(host);
+  if (typeof fetchImpl !== "function") {
+    throw new Error("This Node.js runtime has no global fetch");
+  }
+  const safeName = validateTimelapseVideoName(videoName);
+  if (typeof destinationPath !== "string" || !path.isAbsolute(destinationPath)) {
+    throw new Error("destinationPath must be an absolute local path");
+  }
+  if (!Number.isFinite(maxBytes) || maxBytes <= 0) {
+    throw new Error("maxBytes must be a positive finite number");
+  }
+  const resolvedDest = path.resolve(destinationPath);
+  let parentReal;
+  try {
+    parentReal = realpathSync(path.dirname(resolvedDest));
+  } catch {
+    throw new Error(`Destination directory does not exist: ${path.dirname(resolvedDest)}`);
+  }
+  if (await pathExists(resolvedDest)) {
+    throw new Error(`Destination already exists: ${resolvedDest}`);
+  }
+
+  const url = `http://${host}:${httpPort}/downloads/video/${safeName}`;
+  const response = await fetchImpl(url, {
+    method: "GET",
+    headers: { "accept-encoding": "identity" },
+    redirect: "error",
+    signal: AbortSignal.timeout(TIMELAPSE_DOWNLOAD_TIMEOUT_MS),
+  });
+  const discardBody = async () => {
+    if (!response.body) return;
+    try {
+      await response.body.cancel();
+    } catch {
+      // The response is already being discarded.
+    }
+  };
+  if (response.status !== 200) {
+    await discardBody();
+    throw new Error(`Timelapse download failed: HTTP ${response.status} from ${url}`);
+  }
+
+  let expectedBytes = null;
+  const lengthHeader = response.headers?.get?.("content-length");
+  if (lengthHeader !== null && lengthHeader !== undefined) {
+    const trimmedLength = String(lengthHeader).trim();
+    if (!/^[0-9]+$/.test(trimmedLength)) {
+      await discardBody();
+      throw new Error(`Invalid Content-Length header from ${url}: ${String(lengthHeader)}`);
+    }
+    expectedBytes = Number(trimmedLength);
+    if (!Number.isSafeInteger(expectedBytes)) {
+      await discardBody();
+      throw new Error(`Invalid Content-Length header from ${url}: ${String(lengthHeader)}`);
+    }
+    if (expectedBytes > maxBytes) {
+      await discardBody();
+      throw new Error(
+        `Timelapse video exceeds ${maxBytes} bytes (Content-Length ${expectedBytes})`,
+      );
+    }
+  }
+  if (!response.body) {
+    throw new Error("Timelapse download returned no body");
+  }
+
+  const tempPath = path.join(
+    parentReal,
+    `.creality-timelapse-${randomBytes(8).toString("hex")}.part`,
+  );
+  let handle = null;
+  let reader = null;
+  let bytes = 0;
+  try {
+    handle = await open(tempPath, "wx", 0o600);
+    reader = response.body.getReader();
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      bytes += value.byteLength;
+      if (bytes > maxBytes) {
+        throw new Error(`Timelapse video exceeded ${maxBytes} bytes`);
+      }
+      await writeFileChunk(handle, Buffer.from(value));
+    }
+    reader.releaseLock();
+    reader = null;
+    if (expectedBytes !== null && bytes !== expectedBytes) {
+      throw new Error(
+        `Timelapse download truncated: expected ${expectedBytes} bytes, got ${bytes}`,
+      );
+    }
+    await handle.close();
+    handle = null;
+    const finalPath = path.join(parentReal, path.basename(resolvedDest));
+    try {
+      await linkImpl(tempPath, finalPath);
+    } catch (error) {
+      if (error?.code === "EEXIST") {
+        throw new Error(`Destination already exists: ${resolvedDest}`);
+      }
+      if (["EPERM", "ENOTSUP", "EOPNOTSUPP", "EXDEV"].includes(error?.code)) {
+        throw new Error(
+          `Cannot publish without overwriting (hard link failed with ${error.code}): ${resolvedDest}`,
+        );
+      }
+      throw error;
+    }
+    let tempFileRemaining = null;
+    try {
+      await rmImpl(tempPath, { force: true });
+    } catch {
+      tempFileRemaining = tempPath;
+    }
+    return {
+      downloaded: true,
+      videoName: safeName,
+      destinationPath: resolvedDest,
+      bytes,
+      ...(tempFileRemaining ? { tempFileRemaining } : {}),
+    };
+  } catch (error) {
+    if (reader) {
+      try {
+        await reader.cancel();
+      } catch {}
+      try {
+        reader.releaseLock();
+      } catch {}
+    }
+    if (handle) await handle.close().catch(() => {});
+    await rm(tempPath, { force: true }).catch(() => {});
+    throw error;
+  }
 }
 
 function requireBoolean(value, name) {
@@ -2079,6 +2305,35 @@ export const TOOLS = [
         },
       },
       required: ["filename", "destinationPath"],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false },
+  },
+  {
+    name: "creality_timelapse_list",
+    description:
+      "List timelapse videos stored on the printer (up to 50). Each entry has the gcode file, video name, bytes, start time, and video duration in seconds. Read-only.",
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+    annotations: { readOnlyHint: true },
+  },
+  {
+    name: "creality_timelapse_download",
+    description:
+      "Download one printer timelapse video (numeric .mp4 name) with HTTP GET to an absolute local path. Refuses to overwrite an existing file and refuses files over 1 GiB. If temporary-file cleanup fails after publication, returns tempFileRemaining with the path of a second hard link to the same file; remove that path if present.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        videoName: {
+          type: "string",
+          pattern: "^[0-9]+\\.mp4$",
+          description: "Video filename from creality_timelapse_list, for example 1700000000.mp4.",
+        },
+        destinationPath: {
+          type: "string",
+          description: "Absolute local destination path (must not exist).",
+        },
+      },
+      required: ["videoName", "destinationPath"],
       additionalProperties: false,
     },
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false },
@@ -2688,6 +2943,29 @@ export function createRpcHandler(overrides = {}) {
             httpPort: config.httpPort,
             fetchImpl: config.fetchImpl,
             downloadDir: config.downloadDir,
+          }),
+        );
+      }
+      case "creality_timelapse_list": {
+        requireNoArguments(rawArgs);
+        return toolSuccess(
+          await listTimelapseVideos({
+            host: config.host,
+            wsPort: config.wsPort,
+            settleMs: config.settleMs,
+            WebSocketImpl: config.WebSocketImpl,
+          }),
+        );
+      }
+      case "creality_timelapse_download": {
+        const args = onlyKeys(requireObjectArguments(rawArgs), ["videoName", "destinationPath"]);
+        return toolSuccess(
+          await downloadTimelapseVideo({
+            videoName: args.videoName,
+            destinationPath: args.destinationPath,
+            host: config.host,
+            httpPort: config.httpPort,
+            fetchImpl: config.fetchImpl,
           }),
         );
       }
